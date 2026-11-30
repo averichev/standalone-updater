@@ -587,6 +587,7 @@ impl UpdateManager {
             drop(worker);
             layout.staging.sync()?;
             let mut child = Command::new(layout.staging.path(&job.worker())?)
+                .env_remove(TRIAL)
                 .arg(WORKER_ARGUMENT)
                 .args(&config.arguments)
                 .current_dir(&config.working_directory)
@@ -670,7 +671,7 @@ impl UpdateManager {
     /// True for a trial start under the SQLite protocol. Expose only the private
     /// readiness route and keep external writes/cleanup stopped until activation.
     pub fn is_trial(&self) -> bool {
-        self.0.config.data_policy.uses_snapshot() && std::env::var_os(TRIAL).is_some()
+        trial_start_requested()
     }
 
     /// Wait for the supervisor/worker to commit this process's operation to disk.

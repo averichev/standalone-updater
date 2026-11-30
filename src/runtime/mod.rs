@@ -36,6 +36,12 @@ const TRIAL: &str = "STANDALONE_UPDATER_TRIAL";
 /// Local handshake for applications that isolate trial starts and protect one SQLite database.
 pub const SQLITE_PROTOCOL: u32 = 2;
 
+/// Whether the installer requested an isolated trial start. Applications that
+/// bypass this runtime in external/disabled mode must reject a trial in those modes.
+pub fn trial_start_requested() -> bool {
+    std::env::var_os(TRIAL).is_some()
+}
+
 /// Application build identity. Emit this for [`BUILD_INFO_ARGUMENT`] before
 /// loading business configuration or opening data. This is a local runtime
 /// contract, independent of the wire protocol's schema version.
@@ -268,6 +274,20 @@ pub enum Launch {
 pub async fn launch(config: RuntimeConfig) -> Result<Launch> {
     config.client()?;
     let role = std::env::args().nth(1);
+    if trial_start_requested() {
+        config.validate_installation()?;
+        if !config.data_policy.uses_snapshot()
+            || !matches!(
+                (config.mode, role.as_deref()),
+                (InstallationMode::Supervisor, Some(SERVER_ARGUMENT))
+                    | (InstallationMode::Standalone, _)
+            )
+        {
+            return Err(UpdateError::Unsupported(
+                "пробный запуск требует защиты SQLite в исходном режиме установки",
+            ));
+        }
+    }
     match role.as_deref() {
         Some(WORKER_ARGUMENT) => {
             worker::run(config).await?;
