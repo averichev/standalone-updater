@@ -22,13 +22,13 @@ Cargo package подготовлен как 0.1.0, API эксперимента�
   target протокола v1. Windows/macOS не получают installation runtime.
 - Readiness — заданный приложением fixed loopback HTTP route с nonce/version.
   Иные transports/callback plugin frameworks намеренно не добавлены.
-- Нет data snapshots, migration execution, автоматической ротации/revocation,
+- Приложение выполняет миграции. Feature `sqlite-snapshot` защищает одну SQLite. Вне охвата автоматическая ротация/revocation,
   TUF/freshness, sudo/systemd integration, external-manager delegation или archive
   extraction. В External установка полностью принадлежит оператору/менеджеру.
 - Нет переносимости незавершённого updater journal между старым MockPort и crate,
   гарантии стабильности локального journal/API или автоматической retention policy.
-- Данные приложения неизменны для updater; безопасность действий запущенного
-  подписанного приложения остаётся обязанностью издателя.
+- При выборе политики SQLite приложение изолирует пробный запуск до подтверждения
+  операции. Издатель отвечает за совместимость и восстановление остальных данных.
 
 Наличие lock-файла обеспечивает повторяемое разрешение зависимостей, но не
 обещает побайтно воспроизводимые release-бинарники на разных toolchain/системах.

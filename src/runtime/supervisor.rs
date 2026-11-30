@@ -95,18 +95,12 @@ pub(super) fn recover_interrupted(
     }
     let _operation_lock = store.lock("operation.lock")?;
     let _server_lock = store.lock("server.lock")?;
-    let job: update_worker::RecoveryJob = store.read("job.json")?;
-    if job.executable != executable
-        || status.operation_id.as_deref() != Some(&job.operation_id)
-        || !valid_operation_id(&job.operation_id)
-        || job.rust_target != config.build.rust_target
-        || job.data_compatibility != config.build.data_compatibility
-        || job.product_id != config.build.product_id
-    {
-        return Err(UpdateError::Worker);
-    }
+    let id = status
+        .operation_id
+        .as_deref()
+        .ok_or(UpdateError::Document)?;
     let layout = ExecutableLayout::inspect(executable, &config.updates_directory.join("staging"))?;
-    update_worker::restore_binary(&layout, &job)?;
+    update_worker::restore_job(config, store, &layout, id)?;
     status.recovery_required = false;
     update_worker::transition(
         store,
@@ -128,6 +122,7 @@ fn launch(
     nonce: Option<&str>,
     restart: bool,
     working_directory: &std::path::Path,
+    trial: Option<&str>,
 ) -> Result<Server> {
     let mut command = Command::new(executable);
     command
@@ -143,6 +138,9 @@ fn launch(
     }
     if let Some(nonce) = nonce {
         command.env(HEALTH_NONCE, nonce);
+    }
+    if let Some(id) = trial {
+        command.env(TRIAL, id);
     }
     let parent = std::process::id();
     // A killed launcher must not leave an unmanaged HTTP server behind. This
@@ -205,10 +203,15 @@ pub async fn run(mut config: RuntimeConfig) -> Result<i32> {
     let store = Directory::private(&config.updates_directory)?;
     store.bind_product(&config.build.product_id)?;
     let _supervisor_lock = store.lock("supervisor.lock")?;
+    // A manually replaced launcher must not discard an unfinished SQLite rollback.
+    if config.data_policy.uses_snapshot() {
+        let runtime = Directory::private(&store.as_path().join("runtime"))?;
+        recover_interrupted(&config, &store, &runtime.path(executable_name(&config)?)?)?;
+    }
     let (executable, replaced) = prepare_runtime(&config, &store)?;
-    if !replaced {
+    if !replaced && !config.data_policy.uses_snapshot() {
         recover_interrupted(&config, &store, &executable)?;
-    } else {
+    } else if replaced {
         let mut status = store.status()?;
         if status.state.busy() || status.recovery_required {
             status.recovery_required = false;
@@ -223,14 +226,14 @@ pub async fn run(mut config: RuntimeConfig) -> Result<i32> {
     config.executable = executable.clone();
     let info = update_worker::build_info(&executable).await?;
     update_worker::inspect_candidate(&executable, &config.build, &info.version).await?;
-    let mut version = info.version;
-    config.build.version = version.clone();
+    config.build = info;
     let mut server = launch(
         &executable,
         &arguments,
         None,
         false,
         &config.working_directory,
+        None,
     )?;
     loop {
         let mut bytes = Vec::new();
@@ -261,7 +264,7 @@ pub async fn run(mut config: RuntimeConfig) -> Result<i32> {
             serde_json::from_slice(&bytes).map_err(|_| UpdateError::Document)?;
         if job.parent != server.identity
             || job.executable != executable
-            || job.previous_version != version
+            || job.previous_version != config.build.version
             || job.rust_target != config.build.rust_target
             || job.data_compatibility != config.build.data_compatibility
             || job.product_id != config.build.product_id
@@ -270,8 +273,7 @@ pub async fn run(mut config: RuntimeConfig) -> Result<i32> {
         }
         match install(&config, &store, &job, &mut signals).await {
             Ok(Some(next)) => {
-                version = update_worker::build_info(&executable).await?.version;
-                config.build.version = version.clone();
+                config.build = update_worker::build_info(&executable).await?;
                 server = next;
             }
             Ok(None) => return Ok(0),
@@ -306,6 +308,10 @@ async fn start_checked(
         Some(&nonce),
         true,
         &config.working_directory,
+        config
+            .data_policy
+            .uses_snapshot()
+            .then_some(&job.operation_id),
     )?;
     if !rollback {
         update_worker::transition(
@@ -350,41 +356,40 @@ async fn install(
     let client = effective.client()?;
     let metadata = client.verify_context(&job.signed.version, &job.signed.signed_metadata)?;
     let server_lock = store.lock("server.lock")?;
-    let switched = update_worker::switch_binary(store, &mut status, job, &layout, &metadata);
+    let switched =
+        update_worker::switch_installation(config, store, &mut status, job, &layout, &metadata);
     drop(server_lock);
     if matches!(switched, Err(UpdateError::Stale)) {
         return Err(UpdateError::Stale);
     }
     let mut stopped = false;
-    let result = match switched {
-        Ok(()) => {
-            start_checked(
-                config,
-                store,
-                &mut status,
-                job,
-                &job.signed.version,
-                signals,
-                &mut stopped,
-            )
-            .await
+    let result = async {
+        switched?;
+        let mut server = start_checked(
+            config,
+            store,
+            &mut status,
+            job,
+            &job.signed.version,
+            signals,
+            &mut stopped,
+        )
+        .await?;
+        status.recovery_required = false;
+        if let Err(error) = update_worker::transition(
+            store,
+            &mut status,
+            Stage::Completed,
+            format!("Установлена версия {}", job.signed.version),
+        ) {
+            update_worker::stop_child(&mut server.child).await?;
+            return Err(error);
         }
-        Err(error) => Err(error),
-    };
+        Ok(server)
+    }
+    .await;
     let server = match result {
-        Ok(mut server) => {
-            status.recovery_required = false;
-            if let Err(error) = update_worker::transition(
-                store,
-                &mut status,
-                Stage::Completed,
-                format!("Установлена версия {}", job.signed.version),
-            ) {
-                update_worker::stop_child(&mut server.child).await?;
-                return Err(error);
-            }
-            Some(server)
-        }
+        Ok(server) => Some(server),
         Err(error) => {
             if matches!(error, UpdateError::Trust(_) | UpdateError::Integrity(_)) {
                 status.check_outcome = CheckOutcome::TrustError;
@@ -396,7 +401,7 @@ async fn install(
                 format!("{error}. Восстановление предыдущего бинарника"),
             )?;
             let server_lock = store.lock("server.lock")?;
-            update_worker::restore_binary(&layout, &job.recovery())?;
+            update_worker::restore_job(config, store, &layout, &job.operation_id)?;
             drop(server_lock);
             if stopped {
                 update_worker::transition(

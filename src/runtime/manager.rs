@@ -85,6 +85,13 @@ impl UpdateManager {
         } else {
             config.layout().map_err(|e| e.to_string())
         };
+        #[cfg(feature = "sqlite-snapshot")]
+        if let DataPolicy::Sqlite(db) = &config.data_policy
+            && std::env::var_os(TRIAL).is_some()
+        {
+            let layout = layout.as_ref().map_err(|_| UpdateError::Worker)?;
+            sqlite::check_trial(db, &layout.staging, &store, &config.build)?;
+        }
         if config.mode != InstallationMode::External
             && config.executable != std::env::current_exe()?
         {
@@ -660,6 +667,35 @@ impl UpdateManager {
         }
     }
 
+    /// True for a trial start under the SQLite protocol. Expose only the private
+    /// readiness route and keep external writes/cleanup stopped until activation.
+    pub fn is_trial(&self) -> bool {
+        self.0.config.data_policy.uses_snapshot() && std::env::var_os(TRIAL).is_some()
+    }
+
+    /// Wait for the supervisor/worker to commit this process's operation to disk.
+    /// On failure exit without serving user traffic. Ordinary starts return at once.
+    pub async fn wait_for_activation(&self) -> Result<()> {
+        if !self.is_trial() {
+            return Ok(());
+        }
+        let id = std::env::var(TRIAL).map_err(|_| UpdateError::Worker)?;
+        if !valid_operation_id(&id) {
+            return Err(UpdateError::Worker);
+        }
+        loop {
+            let store = self.0.store.clone();
+            let expected = id.clone();
+            if tokio::task::spawn_blocking(move || activation_committed(&store, &expected))
+                .await
+                .map_err(|_| UpdateError::Worker)??
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// Commit a clean shutdown after listener drain and application resource
     /// closure. Failure to call this cancels the switch. Return from main promptly
     /// after success; the worker also requires the old process to exit.
@@ -698,6 +734,33 @@ impl UpdateManager {
             drop(channel.child);
         }
         Ok(())
+    }
+}
+
+fn activation_committed(store: &Directory, id: &str) -> Result<bool> {
+    // Read the final state under the same lock held through commit and rollback.
+    let lock = match store.lock("operation.lock") {
+        Ok(lock) => Some(lock),
+        Err(UpdateError::Busy) => None,
+        Err(error) => return Err(error),
+    };
+    let status = store.status()?;
+    if status.operation_id.as_deref() != Some(id) || status.recovery_required {
+        return Err(UpdateError::Stale);
+    }
+    match status.state {
+        Stage::Completed | Stage::RolledBack => {
+            if lock.is_some() {
+                store.sync()?;
+            }
+            Ok(lock.is_some())
+        }
+        Stage::Starting | Stage::HealthCheck | Stage::RollingBack
+            if status.worker.as_ref().is_some_and(files::process_alive) =>
+        {
+            Ok(false)
+        }
+        _ => Err(UpdateError::Worker),
     }
 }
 

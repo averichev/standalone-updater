@@ -45,7 +45,7 @@ Readiness route принадлежит приложению и не приним
 | Авария вместо штатного stop | Durable clean marker + EOF + exit исходного процесса; у supervisor дополнительно успешный exit и bounded control pipe |
 | Потеря питания/авария при switch | Сначала fsync файла и директорий/backup/job/intent; затем atomic same-filesystem rename и fsync обеих директорий; восстановление по прежнему hash |
 | Старая/чужая готовность | Фиксированный loopback probe без redirect/proxy, точные version + случайный nonce запуска, проверка живого child и survival window |
-| Ошибка новой версии | Завершение child, проверка backup, binary-only rollback и readiness прежней версии |
+| Ошибка новой версии | Завершение child, проверка backup, восстановление бинарника и предусмотренного политикой снимка, readiness прежней версии |
 | Затёртая ручная установка | Неизвестный current hash блокирует restore; original launcher с новым hash осознанно supersedes прежний runtime |
 | Утечка секретов | Typed errors с ErrorKind вместо OS paths/remote bodies; redacted Debug; URL/argv/cwd/environment отсутствуют в update jobs и status; transient JWS context не содержит transport URL |
 | Изменение пользовательских данных updater-ом | Runtime пишет только executable и отдельное updater-поддерево; не открывает бизнес-БД, не применяет migrations, не создаёт копий данных |
@@ -66,8 +66,7 @@ Readiness route принадлежит приложению и не приним
 - Подпись подтверждает издателя и байты, а не безопасность бизнес-кода. Совпадение
   fingerprint не доказывает семантическую совместимость; malicious/ошибочный
   publisher может ложно сообщить совместимость и повредить данные при запуске.
-- Binary rollback не восстанавливает БД, файлы, внешние эффекты или очереди.
-  Изменённые migrations требуют ручного плана backup/migration и ManualOnly.
+- `RequireExact` защищает бинарник. Политика `Sqlite` защищает также одну настроенную базу. Для внешних файлов, очередей и других процессов записи нужна изоляция до подтверждения установки. [Руководство SQLite](rust-sqlite-app.md#установка-с-миграциями-sqlite)
 - Гарантии atomicity/durability рассчитаны на локальную Linux filesystem с
   корректными rename/fsync/hard-link/flock semantics. NFS/CIFS/overlay и аварии
   накопителя требуют отдельных испытаний. Staging на другой filesystem запрещён.

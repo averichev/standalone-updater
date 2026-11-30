@@ -10,6 +10,8 @@
 //! stderr: supervised stdout is a bounded private control channel.
 mod files;
 mod manager;
+#[cfg(feature = "sqlite-snapshot")]
+mod sqlite;
 mod supervisor;
 #[cfg(test)]
 mod tests;
@@ -29,6 +31,10 @@ pub const WORKER_ARGUMENT: &str = "--standalone-updater-worker";
 /// Explicit offline recovery command; the application must be stopped first.
 pub const RECOVER_ARGUMENT: &str = "--standalone-updater-recover";
 const HEALTH_NONCE: &str = "STANDALONE_UPDATER_HEALTH_NONCE";
+const TRIAL: &str = "STANDALONE_UPDATER_TRIAL";
+
+/// Local handshake for applications that isolate trial starts and protect one SQLite database.
+pub const SQLITE_PROTOCOL: u32 = 2;
 
 /// Application build identity. Emit this for [`BUILD_INFO_ARGUMENT`] before
 /// loading business configuration or opening data. This is a local runtime
@@ -42,13 +48,31 @@ pub struct BuildInfo {
     pub rust_target: String,
     /// Permanent publisher UUID, matching the configured protocol source.
     pub product_id: String,
-    /// Runtime handshake version. Currently 1.
+    /// Runtime handshake. Use 1 for binary rollback or 2 for SQLite rollback.
     pub self_update_protocol: u32,
-    /// Non-secret fingerprint of migrations and data formats. Equality is
-    /// necessary, but the publisher must also preserve semantic compatibility.
+    /// For protocol 1 this is an exact fingerprint. Protocol 2 uses
+    /// `file-format:schema-fingerprint`. Only the SQLite schema may differ.
     pub data_compatibility: String,
 }
 impl BuildInfo {
+    fn accepts_data(&self, candidate: &str) -> bool {
+        if self.self_update_protocol == 1 {
+            return self.data_compatibility == candidate;
+        }
+        fn format(value: &str) -> Option<&str> {
+            let (files, schema) = value.split_once(':')?;
+            (value.len() <= 256
+                && !files.is_empty()
+                && !schema.is_empty()
+                && value
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b".:_-".contains(&c))
+                && !schema.contains(':'))
+            .then_some(files)
+        }
+        self.self_update_protocol == SQLITE_PROTOCOL
+            && format(&self.data_compatibility).is_some_and(|f| Some(f) == format(candidate))
+    }
     /// Answer an isolated build-info invocation. Returns whether it was handled.
     pub fn handle_cli(&self) -> Result<bool> {
         if std::env::args().skip(1).collect::<Vec<_>>() == [BUILD_INFO_ARGUMENT] {
@@ -89,13 +113,27 @@ pub enum InstallationMode {
     External,
 }
 
-/// Binary rollback never rolls back user data.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Application data protected during installation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "sqlite-snapshot"), derive(Copy))]
 pub enum DataPolicy {
     /// Require the same nonempty data compatibility fingerprint in preflight.
     RequireExact,
     /// Permit checks but disable installation until an operator handles data.
     ManualOnly,
+    /// Take a verified offline snapshot after drain. Both releases must implement
+    /// protocol 2 and withhold external traffic until activation.
+    #[cfg(feature = "sqlite-snapshot")]
+    Sqlite(PathBuf),
+}
+impl DataPolicy {
+    fn uses_snapshot(&self) -> bool {
+        #[cfg(feature = "sqlite-snapshot")]
+        if matches!(self, Self::Sqlite(_)) {
+            return true;
+        }
+        false
+    }
 }
 
 /// Bounded loopback HTTP readiness probe, with an instance nonce to reject a
@@ -161,7 +199,9 @@ pub struct RuntimeConfig {
 }
 impl RuntimeConfig {
     pub(crate) fn client(&self) -> Result<UpdateClient> {
-        if self.build.product_id != self.source.product_id || self.build.self_update_protocol != 1 {
+        if self.build.product_id != self.source.product_id
+            || !matches!(self.build.self_update_protocol, 1 | SQLITE_PROTOCOL)
+        {
             return Err(UpdateError::Trust("application build identity mismatch"));
         }
         UpdateClient::new(
@@ -177,6 +217,13 @@ impl RuntimeConfig {
             ));
         }
         let target = self.build.protocol_target()?;
+        if self.data_policy.uses_snapshot() != (self.build.self_update_protocol == SQLITE_PROTOCOL)
+            || !self.build.accepts_data(&self.build.data_compatibility)
+        {
+            return Err(UpdateError::Unsupported(
+                "политика восстановления не соответствует протоколу сборки",
+            ));
+        }
         if !target.starts_with("linux-")
             || self.build.data_compatibility.is_empty()
             || self.build.data_compatibility.len() > 256
@@ -239,12 +286,17 @@ pub async fn launch(config: RuntimeConfig) -> Result<Launch> {
             Ok(Launch::Exit(supervisor::run(config).await?))
         }
         Some(SERVER_ARGUMENT) => Err(UpdateError::Worker),
-        _ => Ok(Launch::Serve(UpdateManager::new(config, None)?)),
+        _ => {
+            if config.mode == InstallationMode::Standalone && config.data_policy.uses_snapshot() {
+                resume_standalone(&config)?;
+            }
+            Ok(Launch::Serve(UpdateManager::new(config, None)?))
+        }
     }
 }
 
-/// Offline binary-only recovery. Requires no running server/supervisor/worker.
-/// Never modifies business data; restore the process with its original settings.
+/// Offline recovery of the binary and its recorded SQLite snapshot, if any.
+/// Requires no running server/supervisor/worker.
 pub fn recover(config: &RuntimeConfig) -> Result<()> {
     worker::recover(config)
 }
@@ -253,4 +305,47 @@ pub fn recover(config: &RuntimeConfig) -> Result<()> {
 /// A manually replaced launcher intentionally supersedes the prior working copy.
 pub fn active_executable(config: &RuntimeConfig) -> Result<Option<PathBuf>> {
     supervisor::active_executable(config)
+}
+
+fn resume_standalone(config: &RuntimeConfig) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let store = files::Directory::private(&config.updates_directory)?;
+    let status = store.status()?;
+    if status.state == Stage::Stopping && status.worker.as_ref().is_some_and(files::process_alive) {
+        return Err(UpdateError::Busy);
+    }
+    if status.state.may_have_switched() || status.recovery_required {
+        let trial = std::env::var(TRIAL).ok();
+        if status.worker.as_ref().is_some_and(files::process_alive) {
+            if trial.is_some() && trial == status.operation_id {
+                return Ok(());
+            }
+            return Err(UpdateError::Busy);
+        }
+        recover(config)?;
+        // This process may still be executing the replaced candidate inode.
+        return Err(std::process::Command::new(&config.executable)
+            .args(&config.arguments)
+            .env_remove(TRIAL)
+            .env_remove(HEALTH_NONCE)
+            .exec()
+            .into());
+    }
+    Ok(())
+}
+
+/// Exclude application CLI writers from the update/recovery window. Hold the
+/// returned guard until all connections close. Use the same trusted update directory
+/// as the service, including when invoking a CLI while the service is stopped.
+pub fn lock_data_command(directory: &std::path::Path) -> Result<impl Drop + use<>> {
+    let store = files::Directory::private(directory)?;
+    let lock = store.lock("operation.lock")?;
+    let status = store.status()?;
+    if status.state == Stage::Stopping
+        || status.state.may_have_switched()
+        || status.recovery_required
+    {
+        return Err(UpdateError::Busy);
+    }
+    Ok(lock)
 }

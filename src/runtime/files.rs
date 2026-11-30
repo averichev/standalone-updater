@@ -319,7 +319,7 @@ pub fn process_alive(identity: &ProcessIdentity) -> bool {
 
 /// Reject lexical traversal and symlinks in every ancestor. Root-owned sticky
 /// temporary roots are allowed; the final state/staging directory is always 0700.
-fn absolute(path: &Path) -> Result<PathBuf> {
+pub(super) fn absolute(path: &Path) -> Result<PathBuf> {
     if path
         .components()
         .any(|p| matches!(p, std::path::Component::ParentDir))
@@ -332,7 +332,7 @@ fn absolute(path: &Path) -> Result<PathBuf> {
         Ok(std::env::current_dir()?.join(path))
     }
 }
-fn secure_parents(path: &Path) -> Result<()> {
+pub(super) fn secure_parents(path: &Path) -> Result<()> {
     let parent = path
         .parent()
         .ok_or(UpdateError::Unsupported("missing parent"))?;

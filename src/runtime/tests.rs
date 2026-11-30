@@ -84,16 +84,12 @@ fn lock_release_does_not_wait_for_an_unrelated_forked_child_to_exec() {
     );
 }
 
-#[test]
-fn supervisor_recovers_failed_with_recovery_required_without_replaying_completed_jobs() {
-    let temporary = tempfile::tempdir().unwrap();
-    let (store, layout, job, metadata, mut status) = fixture(temporary.path());
-    switch_binary(&store, &mut status, &job, &layout, &metadata).unwrap();
-    status.state = Stage::Failed;
-    status.recovery_required = true;
-    store.save_status(&mut status).unwrap();
-    store.write("job.json", &job.recovery()).unwrap();
-    let config = RuntimeConfig {
+fn runtime_config(
+    store: &Directory,
+    layout: &ExecutableLayout,
+    job: &PreparedJob,
+) -> RuntimeConfig {
+    RuntimeConfig {
         source: UpdateSource {
             product_id: job.product_id.clone(),
             manifest_url: "http://127.0.0.1:1/manifest".into(),
@@ -117,10 +113,22 @@ fn supervisor_recovers_failed_with_recovery_required_without_replaying_completed
         executable: layout.executable.clone(),
         updates_directory: store.as_path().into(),
         arguments: vec![],
-        working_directory: temporary.path().into(),
+        working_directory: store.as_path().parent().unwrap().into(),
         data_policy: DataPolicy::RequireExact,
         readiness: Readiness::http("127.0.0.1:8080".parse().unwrap(), "/ready"),
-    };
+    }
+}
+
+#[test]
+fn supervisor_recovers_failed_with_recovery_required_without_replaying_completed_jobs() {
+    let temporary = tempfile::tempdir().unwrap();
+    let (store, layout, job, metadata, mut status) = fixture(temporary.path());
+    switch_binary(&store, &mut status, &job, &layout, &metadata).unwrap();
+    status.state = Stage::Failed;
+    status.recovery_required = true;
+    store.save_status(&mut status).unwrap();
+    store.write("job.json", &job.recovery()).unwrap();
+    let config = runtime_config(&store, &layout, &job);
     supervisor::recover_interrupted(&config, &store, &layout.executable).unwrap();
     assert_eq!(store.status().unwrap().state, Stage::RolledBack);
     assert!(!store.status().unwrap().recovery_required);
@@ -132,6 +140,96 @@ fn supervisor_recovers_failed_with_recovery_required_without_replaying_completed
     status.recovery_required = false;
     store.save_status(&mut status).unwrap();
     assert!(super::recover(&config).is_err());
+}
+
+#[cfg(feature = "sqlite-snapshot")]
+#[test]
+fn sqlite_recovery_restores_committed_wal_pages_and_does_not_replay() {
+    use rusqlite::Connection;
+    let root = tempfile::tempdir().unwrap();
+    let (store, layout, mut job, metadata, mut status) = fixture(root.path());
+    let path = root.path().join("app.sqlite");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE records(value TEXT); INSERT INTO records VALUES ('before');",
+    )
+    .unwrap();
+    assert!(root.path().join("app.sqlite-wal").metadata().unwrap().len() > 0);
+    let mut config = runtime_config(&store, &layout, &job);
+    config.data_policy = DataPolicy::Sqlite(path.clone());
+    config.build.self_update_protocol = SQLITE_PROTOCOL;
+    job.data_compatibility = "files-v1:schema17".into();
+    config.build.data_compatibility = job.data_compatibility.clone();
+    switch_installation(&config, &store, &mut status, &job, &layout, &metadata).unwrap();
+    db.execute_batch("DROP TABLE records; CREATE TABLE new_schema(id INTEGER);")
+        .unwrap();
+    drop(db);
+    // A standalone restart can be running the candidate when recovery begins.
+    config.build.data_compatibility = "files-v1:schema18".into();
+    assert!(super::lock_data_command(store.as_path()).is_err());
+    super::recover(&config).unwrap();
+    let db = Connection::open(path).unwrap();
+    assert_eq!(
+        db.query_row("SELECT value FROM records", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "before"
+    );
+    assert!(db.prepare("SELECT id FROM new_schema").is_err());
+    assert_eq!(
+        hash_file(&mut open_regular(&job.executable).unwrap()).unwrap(),
+        job.previous_sha256
+    );
+    db.execute("INSERT INTO records VALUES ('after rollback')", [])
+        .unwrap();
+    assert!(super::recover(&config).is_err());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM records", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[cfg(feature = "sqlite-snapshot")]
+#[test]
+fn sqlite_restore_rejects_a_different_database_or_damaged_snapshot() {
+    use rusqlite::Connection;
+    let root = tempfile::tempdir().unwrap();
+    let (store, layout, mut job, metadata, mut status) = fixture(root.path());
+    let db = root.path().join("original.sqlite");
+    let other = root.path().join("other.sqlite");
+    for path in [&db, &other] {
+        Connection::open(path)
+            .unwrap()
+            .execute("CREATE TABLE marker(id INTEGER)", [])
+            .unwrap();
+    }
+    let mut config = runtime_config(&store, &layout, &job);
+    job.data_compatibility = "files-v1:schema17".into();
+    config.build.data_compatibility = job.data_compatibility.clone();
+    config.build.self_update_protocol = SQLITE_PROTOCOL;
+    assert!(config.build.accepts_data("files-v1:schema18"));
+    assert!(!config.build.accepts_data("files-v2:schema18"));
+    assert!(!config.build.accepts_data("files-v1:"));
+    config.data_policy = DataPolicy::Sqlite(db.clone());
+    switch_installation(&config, &store, &mut status, &job, &layout, &metadata).unwrap();
+    config.data_policy = DataPolicy::Sqlite(other);
+    assert!(super::recover(&config).is_err());
+    config.data_policy = DataPolicy::Sqlite(db.clone());
+    fs::write(layout.staging.path("rollback.sqlite").unwrap(), b"damaged").unwrap();
+    Connection::open(&db)
+        .unwrap()
+        .execute("INSERT INTO marker VALUES (42)", [])
+        .unwrap();
+    assert!(super::recover(&config).is_err());
+    assert_eq!(
+        Connection::open(db)
+            .unwrap()
+            .query_row("SELECT id FROM marker", [], |r| r.get::<_, i32>(0))
+            .unwrap(),
+        42
+    );
+    assert_ne!(store.status().unwrap().state, Stage::RolledBack);
 }
 
 #[tokio::test]

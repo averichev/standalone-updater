@@ -43,6 +43,14 @@ pub struct RecoveryJob {
     pub rust_target: String,
     pub product_id: String,
     pub data_compatibility: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sqlite: Option<DatabaseSnapshot>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseSnapshot {
+    pub database_id: String,
+    pub sha256: String,
 }
 impl RecoveryJob {
     pub fn backup(&self) -> String {
@@ -63,6 +71,7 @@ impl PreparedJob {
             rust_target: self.rust_target.clone(),
             product_id: self.product_id.clone(),
             data_compatibility: self.data_compatibility.clone(),
+            sqlite: None,
         }
     }
     pub fn part(&self) -> String {
@@ -102,9 +111,14 @@ pub async fn inspect_candidate(path: &Path, expected: &BuildInfo, version: &str)
             "candidate version/product/Rust target mismatch",
         ));
     }
-    if info.self_update_protocol != 1 || info.data_compatibility != expected.data_compatibility {
+    if info.self_update_protocol != expected.self_update_protocol {
         return Err(UpdateError::Unsupported(
-            "data compatibility changed or runtime handshake unsupported; manual update required",
+            "версия протокола установки не поддерживается",
+        ));
+    }
+    if !expected.accepts_data(&info.data_compatibility) {
+        return Err(UpdateError::Unsupported(
+            "изменился формат данных за пределами автоматического отката",
         ));
     }
     Ok(())
@@ -267,7 +281,7 @@ async fn run_job(
     {
         return Err(UpdateError::Worker);
     }
-    let switched = switch_binary(store, status, job, &layout, &metadata);
+    let switched = switch_installation(config, store, status, job, &layout, &metadata);
     drop(server_lock);
     if matches!(switched, Err(UpdateError::Stale)) {
         return Err(UpdateError::Stale);
@@ -306,7 +320,7 @@ async fn run_job(
                 format!("{error}. Восстановление предыдущего бинарника"),
             )?;
             let server_lock = store.lock("server.lock")?;
-            restore_binary(&layout, &job.recovery())?;
+            restore_job(config, store, &layout, &job.operation_id)?;
             drop(server_lock);
             match launch_and_check(config, store, status, job, &job.previous_version).await {
                 Ok(_child) => {
@@ -315,10 +329,7 @@ async fn run_job(
                         store,
                         status,
                         Stage::RolledBack,
-                        format!(
-                            "{error}. Восстановлен бинарник {}. Пользовательские данные не восстанавливались",
-                            job.previous_version
-                        ),
+                        format!("{error}. Восстановлена версия {}", job.previous_version),
                     )?;
                 }
                 Err(_) => {
@@ -353,7 +364,11 @@ async fn launch_and_check(
         )?;
     }
     let nonce = operation_id()?;
-    let mut child = Command::new(&job.executable)
+    let mut command = Command::new(&job.executable);
+    if config.data_policy.uses_snapshot() {
+        command.env(TRIAL, &job.operation_id);
+    }
+    let mut child = command
         .args(&config.arguments)
         .current_dir(&config.working_directory)
         .env(HEALTH_NONCE, &nonce)
@@ -441,7 +456,71 @@ pub(super) async fn stop_child(child: &mut Child) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+pub(super) fn switch_installation(
+    config: &RuntimeConfig,
+    store: &Directory,
+    status: &mut OperationStatus,
+    job: &PreparedJob,
+    layout: &ExecutableLayout,
+    metadata: &SignedMetadata,
+) -> Result<()> {
+    #[cfg(feature = "sqlite-snapshot")]
+    if let DataPolicy::Sqlite(database) = &config.data_policy {
+        let mut recovery = job.recovery();
+        recovery.sqlite = Some(sqlite::capture(database, &layout.staging)?);
+        store.write("job.json", &recovery)?;
+    }
+    #[cfg(not(feature = "sqlite-snapshot"))]
+    let _ = config;
+    switch_binary(store, status, job, layout, metadata)
+}
+
+pub(super) fn restore_job(
+    config: &RuntimeConfig,
+    store: &Directory,
+    layout: &ExecutableLayout,
+    id: &str,
+) -> Result<()> {
+    let job: RecoveryJob = store.read("job.json")?;
+    if job.operation_id != id
+        || !valid_operation_id(id)
+        || job.executable != layout.executable
+        || job.product_id != config.build.product_id
+        || job.rust_target != config.build.rust_target
+        || !config.build.accepts_data(&job.data_compatibility)
+    {
+        return Err(UpdateError::Integrity(
+            "задание восстановления не соответствует установке",
+        ));
+    }
+    if job.sqlite.is_some() && !config.data_policy.uses_snapshot() {
+        return Err(UpdateError::Unsupported(
+            "для восстановления требуется политика SQLite",
+        ));
+    }
+    if config.data_policy.uses_snapshot()
+        && job.sqlite.is_none()
+        && files::hash_file(&mut files::open_regular(&job.executable)?)? != job.previous_sha256
+    {
+        return Err(UpdateError::Integrity(
+            "отсутствует подтверждённый снимок SQLite",
+        ));
+    }
+    #[cfg(feature = "sqlite-snapshot")]
+    let snapshot = match (&config.data_policy, &job.sqlite) {
+        (DataPolicy::Sqlite(db), Some(snapshot)) => {
+            Some(sqlite::verified(db, &layout.staging, snapshot)?)
+        }
+        _ => None,
+    };
+    restore_binary(layout, &job)?;
+    #[cfg(feature = "sqlite-snapshot")]
+    if let Some(snapshot) = snapshot {
+        snapshot.restore()?;
+    }
+    Ok(())
+}
+
 pub(super) fn switch_binary(
     store: &Directory,
     status: &mut OperationStatus,
@@ -510,29 +589,26 @@ pub fn recover(config: &RuntimeConfig) -> Result<()> {
         effective.executable =
             super::supervisor::active_executable(config)?.ok_or(UpdateError::Worker)?;
     }
-    let job: RecoveryJob = store.read("job.json")?;
     let mut status = store.status()?;
-    if !valid_operation_id(&job.operation_id)
-        || status.operation_id.as_deref() != Some(&job.operation_id)
-        || !status.recovery_required && !status.state.may_have_switched()
-        || job.executable != effective.executable
-        || job.data_compatibility != config.build.data_compatibility
-        || job.product_id != config.build.product_id
-        || job.rust_target != config.build.rust_target
+    if !status.recovery_required && !status.state.may_have_switched()
         || status.worker.as_ref().is_some_and(files::process_alive)
     {
         return Err(UpdateError::Unsupported(
-            "recovery identity/compatibility could not be established",
+            "отсутствует прерванное задание для восстановления",
         ));
     }
+    let id = status
+        .operation_id
+        .as_deref()
+        .ok_or(UpdateError::Document)?;
     let layout = effective.layout()?;
-    restore_binary(&layout, &job)?;
+    restore_job(config, &store, &layout, id)?;
     status.recovery_required = false;
     transition(
         &store,
         &mut status,
         Stage::RolledBack,
-        "Previous binary restored. Restart with the original configuration; user data was not restored",
+        "Предыдущая версия восстановлена. Запустите сервис с исходной конфигурацией",
     )
 }
 

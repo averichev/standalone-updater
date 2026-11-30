@@ -488,7 +488,7 @@ def run_cases(fixtures):
                     instance.wait_stage("available")
                     instance.call("/update/prepare", dict(check_id=checked["operation_id"], version="0.6.0"), "POST")
                     failed = instance.wait_stage("failed")
-                    assert "data compatibility" in failed["status"]["message"]
+                    assert "формат данных" in failed["status"]["message"]
                     assert failed["current_version"] == "0.5.0" and instance.process.poll() is None
                     assert digest(instance.installed) == digest(fixtures / "old")
                     instance.preserved()
